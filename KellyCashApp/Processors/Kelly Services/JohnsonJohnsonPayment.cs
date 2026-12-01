@@ -324,8 +324,8 @@ namespace KellyCashApp.Processors.Kelly_Services
 
                     outputRows.Add(
                         new JohnsonJohnsonOutputRow
-                
-                                            WeekEndingDate =
+                        {
+                            WeekEndingDate =
                                 formattedWeekEndingDate,
 
                             Name =
