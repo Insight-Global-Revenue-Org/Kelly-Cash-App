@@ -149,31 +149,6 @@ namespace KellyCashApp.Processors.Kelly_Services
                 @"\s+",
                 " ");
 
-            /*
-                Examples handled:
-
-                Brett Norton December 2025
-                Emma Williams Bonus Dec. 2025
-                Hany Selim December 2025 180/184 Hours
-                Zainab Khan January 2026 176 Hours
-
-                Chloe Oxley 176 Hours December 2025
-                Shannell Banks 340 Hours January 2026
-                Brittany Winters 90 Hours OT January 2026
-                Brittany Winters 35.33 Hours Ot October 2025
-                Jeremy Verwey December 2025 167.49/184 ST Hours
-
-                Stacey Davis WE 10/4/26
-                Stacey Davis WE 12.13.25
-                Stacey Davis 10.11.26
-
-                Adam Vanderwalker worked 40 hours WE 3/23
-                Isabel Henao Worked 40 Hours W.E. 2.28.26
-
-                Sean Peterson Expense
-                Kevin Tseng Jan Expenses 1/18/2026 - 1/24/2026
-            */
-
             string months =
                 @"January|February|March|April|May|June|" +
                 @"July|August|September|October|November|December|" +
@@ -183,39 +158,47 @@ namespace KellyCashApp.Processors.Kelly_Services
                 $@"^(?<name>.+?)" +
                 $@"(?=" +
 
-                    // Emma Williams Bonus Dec. 2025
-                    // Medhat Kamel Bonus
+                    // John Smith Bonus Dec. 2025
+                    // John Smith Bonus
                     $@"\s+Bonus\b" +
 
-                    // Adam Vanderwalker worked 40 hours
+                    // John Smith worked 40 hours
                     $@"|\s+worked\s+\d+(?:\.\d+)?\s+hours?\b" +
 
-                    // John Wadkins 4 OT hours
-                    // Jeremy Verwey 167.49/184 ST Hours
+                    // John Smith 4 OT hours
+                    // John Smith 167.49/184 ST Hours
                     $@"|\s+\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s+(?:OT|ST|Straight\s+Time)\s+hours?\b" +
 
-                    // Brittany Winters 35.33 Hours OT
+                    // John Smith 35.33 Hours OT
                     $@"|\s+\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s+hours?\s+(?:OT|ST)\b" +
 
-                    // Chloe Oxley 176 Hours
-                    // Hany Selim 180/184 Hours
+                    // John Smith 176 Hours
+                    // John Smith 180/184 Hours
                     $@"|\s+\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s+hours?\b" +
 
-                    // Sean Peterson Expense
+                    // John Smith Expense
                     $@"|\s+Expenses?\b" +
 
-                    // Kevin Tseng Jan Expenses
+                    // John Smith Jan Expenses
                     $@"|\s+(?:{months})\.?\s+Expenses?\b" +
 
-                    // Brett Norton December 2025
-                    // Jeremy Verwey December 2025 ...
+                    // John Smith December 2025
+                    // John Smith December 2025 ...
                     $@"|\s+(?:{months})\.?\s+\d{{4}}\b" +
 
-                    // Stacey Davis WE 10/4/26
-                    // Isabel Henao W.E. 2.28.26
+                    // John Smith June 26'
+                    // John Smith April '26
+                    $@"|\s+(?:{months})\.?\s*(?:['‘’]\s*\d{{2}}|\d{{2}}\s*['‘’])(?!\w)" +
+
+                    // John Smith $167.48 expense WE 8/8/2026
+                    // John Smith $1,234.50
+                    $@"|\s+\$\s*\d[\d,]*(?:\.\d+)?" +
+
+                    // John Smith WE 10/4/26
+                    // John Smith W.E. 2.28.26
                     $@"|\s+(?:WE|W\.E\.)\s+\d{{1,2}}[./-]\d{{1,2}}[./-]\d{{2,4}}\b" +
 
-                    // Stacey Davis 10.11.26
+                    // John Smith 10.11.26
                     $@"|\s+\d{{1,2}}[./-]\d{{1,2}}[./-]\d{{2,4}}\b" +
 
                 $@")";
@@ -230,8 +213,6 @@ namespace KellyCashApp.Processors.Kelly_Services
 
             string workerName = match.Groups["name"].Value.Trim();
 
-            // Remove a trailing separator that was pulled into the contractor name.
-            // Handles regular hyphen, en dash, and em dash.
             workerName = Regex.Replace(
                 workerName,
                 @"\s*[-–—]\s*$",
@@ -255,15 +236,6 @@ namespace KellyCashApp.Processors.Kelly_Services
                 @"January|February|March|April|May|June|" +
                 @"July|August|September|October|November|December|" +
                 @"Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec";
-
-            // ---------------------------------------------------------
-            // First try:
-            //
-            // December 2025
-            // Dec. 2025
-            // January 2026
-            // Jan 2026
-            // ---------------------------------------------------------
 
             Match namedMonthMatch = Regex.Match(
                 value,
@@ -292,16 +264,6 @@ namespace KellyCashApp.Processors.Kelly_Services
                 }
             }
 
-            // ---------------------------------------------------------
-            // Second try:
-            //
-            // WE 10/4/26
-            // WE 12.13.25
-            // 10.11.26
-            // 1/18/2026
-            //
-            // This lets date-based Fee Descriptions provide a month too.
-            // ---------------------------------------------------------
 
             Match dateMatch = Regex.Match(
                 value,
@@ -317,9 +279,6 @@ namespace KellyCashApp.Processors.Kelly_Services
                     int.Parse(
                         dateMatch.Groups["year"].Value);
 
-                // Convert:
-                // 26 -> 2026
-                // 25 -> 2025
                 if (year < 100)
                 {
                     year += 2000;
