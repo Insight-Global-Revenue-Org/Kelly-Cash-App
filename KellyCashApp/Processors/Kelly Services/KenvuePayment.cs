@@ -196,50 +196,56 @@ namespace KellyCashApp.Processors.Kelly_Services
                 // unchanged so the old amount-only behavior is used.
                 // -----------------------------------------------------
 
+                // -----------------------------------------------------
+                // KENVUE MONTH MATCHING LOGIC
+                //
+                // Priority 1: Exact month and year.
+                // Priority 2: First 7 days of the following month.
+                // Never consider invoices from the previous month.
+                // -----------------------------------------------------
+
+                OirLookupRow? bestMatch = null;
+
                 if (feeMonth.HasValue)
                 {
-                    possibleMatches =
-                        possibleMatches
-                            .Where(x =>
-                            {
-                                int oirMonthIndex =
-                                    (x.WeekEndingDate.Year * 12)
-                                    + x.WeekEndingDate.Month;
+                    DateTime targetMonth = new DateTime(
+                        feeMonth.Value.Year,
+                        feeMonth.Value.Month,
+                        1);
 
-                                int feeMonthIndex =
-                                    (feeMonth.Value.Year * 12)
-                                    + feeMonth.Value.Month;
+                    DateTime nextMonth = targetMonth.AddMonths(1);
 
-                                int monthDifference =
-                                    Math.Abs(
-                                        oirMonthIndex -
-                                        feeMonthIndex);
+                    // Exclusive cutoff: the 8th day of the next month.
+                    DateTime nextMonthCutoff = nextMonth.AddDays(7);
 
-                                return monthDifference <= 1;
-                            })
-                            .ToList();
-                }
-                else
-                {
-                    // TEMPORARY:
-                    // Do not allow invoice matching when no month/year
-                    // could be parsed from the VMS Fee Description.
-                    possibleMatches.Clear();
-                }
+                    // PRIORITY 1:
+                    // Search invoices within the exact fee month.
+                    var exactMonthMatches = possibleMatches
+                        .Where(x =>
+                            x.WeekEndingDate >= targetMonth &&
+                            x.WeekEndingDate < nextMonth)
+                        .ToList();
 
-                // -----------------------------------------------------
-                // Find ONE OIR invoice.
-                //
-                // Select whichever Amount Due is closest to LineTotal,
-                // but only accept it if the difference is within 5%.
-                //
-                // WeekEndingDate does not affect matching.
-                // -----------------------------------------------------
-
-                OirLookupRow? bestMatch =
-                    FindClosestInvoiceMatch(
-                        possibleMatches,
+                    bestMatch = FindClosestInvoiceMatch(
+                        exactMonthMatches,
                         aggregateAmountPaid);
+
+                    // PRIORITY 2:
+                    // If no valid exact-month match was found,
+                    // search the first 7 days of the following month.
+                    if (bestMatch == null)
+                    {
+                        var nextMonthMatches = possibleMatches
+                            .Where(x =>
+                                x.WeekEndingDate >= nextMonth &&
+                                x.WeekEndingDate < nextMonthCutoff)
+                            .ToList();
+
+                        bestMatch = FindClosestInvoiceMatch(
+                            nextMonthMatches,
+                            aggregateAmountPaid);
+                    }
+                }
 
                 if (bestMatch != null)
                 {
