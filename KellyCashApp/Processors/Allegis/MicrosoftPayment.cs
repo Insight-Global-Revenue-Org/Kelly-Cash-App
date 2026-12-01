@@ -103,43 +103,93 @@ namespace KellyCashApp.Processors.Allegis
                     vmsMatch = foundVmsRows.FirstOrDefault();
                 }
 
+                // -----------------------------------------------------
+                // MICROSOFT STRICT MONTHLY MATCHING LOGIC
+                //
+                // Priority 1: Exact month, full amount.
+                // Priority 2: Exact month, pre-tax amount.
+                // Priority 3: First 7 days of next month, full amount.
+                // Priority 4: First 7 days of next month, pre-tax amount.
+                // -----------------------------------------------------
+
                 DateTime monthStart = new DateTime(
                     lineItemEndDate.Year,
                     lineItemEndDate.Month,
                     1);
 
-                DateTime monthEnd = lineItemEndDate.AddDays(14);
+                DateTime nextMonth = monthStart.AddMonths(1);
 
+                // Exclusive cutoff: the 8th day of the next month.
+                DateTime nextMonthCutoff = nextMonth.AddDays(7);
+
+                // Build the available invoice pool.
+                // Exclude invoices that have already been matched.
                 var possibleMatches = oirRows
                     .Where(x =>
                         !string.IsNullOrWhiteSpace(x.Invoice)
                         && !usedInvoices.Contains(x.Invoice.Trim())
                         && x.Name.Equals(
                             name,
-                            StringComparison.OrdinalIgnoreCase)
-                        && x.WeekEndingDate >= monthStart
-                        && x.WeekEndingDate <= monthEnd)
+                            StringComparison.OrdinalIgnoreCase))
                     .OrderBy(x => x.WeekEndingDate)
                     .ToList();
 
                 bool matchedWithoutTax = false;
 
-                // PRIORITY 1:
-                // Attempt to match one invoice using the full payment amount.
+                // -----------------------------------------------------
+                // PRIORITY 1 & 2:
+                // Search invoices within the exact month.
+                // -----------------------------------------------------
+
+                var exactMonthMatches = possibleMatches
+                    .Where(x =>
+                        x.WeekEndingDate >= monthStart &&
+                        x.WeekEndingDate < nextMonth)
+                    .ToList();
+
                 OirLookupRow? bestMatch = FindBestInvoiceMatch(
-                    possibleMatches,
+                    exactMonthMatches,
                     aggregateAmount);
 
-                // PRIORITY 2:
-                // Attempt to match the amount excluding sales tax.
+                // Try the pre-tax amount within the exact month.
                 if (bestMatch == null && tax != 0)
                 {
                     bestMatch = FindBestInvoiceMatch(
-                        possibleMatches,
+                        exactMonthMatches,
                         preTaxAggregateAmount);
 
                     if (bestMatch != null)
                         matchedWithoutTax = true;
+                }
+
+                // -----------------------------------------------------
+                // PRIORITY 3 & 4:
+                // Only search the first 7 days of the following month
+                // if no valid exact-month invoice was found.
+                // -----------------------------------------------------
+
+                if (bestMatch == null)
+                {
+                    var nextMonthMatches = possibleMatches
+                        .Where(x =>
+                            x.WeekEndingDate >= nextMonth &&
+                            x.WeekEndingDate < nextMonthCutoff)
+                        .ToList();
+
+                    bestMatch = FindBestInvoiceMatch(
+                        nextMonthMatches,
+                        aggregateAmount);
+
+                    // Try the pre-tax amount within the fallback window.
+                    if (bestMatch == null && tax != 0)
+                    {
+                        bestMatch = FindBestInvoiceMatch(
+                            nextMonthMatches,
+                            preTaxAggregateAmount);
+
+                        if (bestMatch != null)
+                            matchedWithoutTax = true;
+                    }
                 }
 
                 // Prevent the invoice from being matched again.
