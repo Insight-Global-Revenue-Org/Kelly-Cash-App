@@ -54,11 +54,12 @@ namespace KellyCashApp.Processors.Allegis
 
             var oirRows = BuildOirRows(openInvoiceMatches);
 
+            var usedInvoices = new HashSet<string>(
+            StringComparer.OrdinalIgnoreCase);
+
             int lastRow = worksheet.LastRowUsed()?.RowNumber() ?? FirstDataRow;
 
             var outputRows = new List<MicrosoftOutputRow>();
-
-            int groupId = 0;
 
             var nameChanges = Rename.LoadNameChanges();
 
@@ -76,7 +77,6 @@ namespace KellyCashApp.Processors.Allegis
                 if (lineItemEndDate == DateTime.MinValue)
                     continue;
 
-                groupId++;
                 string formattedLineItemEndDate = lineItemEndDate.ToString("MM/dd/yyyy");
 
 
@@ -112,7 +112,11 @@ namespace KellyCashApp.Processors.Allegis
 
                 var possibleMatches = oirRows
                     .Where(x =>
-                        x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                        !string.IsNullOrWhiteSpace(x.Invoice)
+                        && !usedInvoices.Contains(x.Invoice.Trim())
+                        && x.Name.Equals(
+                            name,
+                            StringComparison.OrdinalIgnoreCase)
                         && x.WeekEndingDate >= monthStart
                         && x.WeekEndingDate <= monthEnd)
                     .OrderBy(x => x.WeekEndingDate)
@@ -120,67 +124,69 @@ namespace KellyCashApp.Processors.Allegis
 
                 bool matchedWithoutTax = false;
 
-                var matches = FindBestInvoiceCombination(possibleMatches, aggregateAmount);
+                // PRIORITY 1:
+                // Attempt to match one invoice using the full payment amount.
+                OirLookupRow? bestMatch = FindBestInvoiceMatch(
+                    possibleMatches,
+                    aggregateAmount);
 
-                if (!matches.Any() && tax != 0)
+                // PRIORITY 2:
+                // Attempt to match the amount excluding sales tax.
+                if (bestMatch == null && tax != 0)
                 {
-                    matches = FindBestInvoiceCombination(possibleMatches, preTaxAggregateAmount);
+                    bestMatch = FindBestInvoiceMatch(
+                        possibleMatches,
+                        preTaxAggregateAmount);
 
-                    if (matches.Any())
+                    if (bestMatch != null)
                         matchedWithoutTax = true;
                 }
 
-                if (matches.Any())
+                // Prevent the invoice from being matched again.
+                if (bestMatch != null)
                 {
-                    foreach (var match in matches)
-                    {
-                        outputRows.Add(new MicrosoftOutputRow
-                        {
-                            WeekEndingDate = match.WeekEndingDate.ToString("MM/dd/yyyy"),
-                            Name = name,
-                            Invoice = match.Invoice,
-                            AmountDue = match.AmountDue,
-                            InvoiceLineItemEndDate = formattedLineItemEndDate,
-                            AggregateInvoiceLineItemAmount = aggregateAmount,
-                            Tax = tax,
-                            Notes = matchedWithoutTax
-                                ? "Sales Tax was not included in Amount Due!"
-                                : "",
-                            GroupId = groupId,
-                            Concat = $"{name} {formattedLineItemEndDate}",
-                            MicrosoftInvoice = microsoftInvoice,
-                            VmsIdentifier = vmsIdentifier,
-                            AggregateInvoicedNet = vmsMatch?.AggregateInvoicedNet ?? 0,
-                            Hours = vmsMatch?.Hours ?? 0,
-                            RtRate = vmsMatch?.RtRate ?? 0,
-                            OtRate = vmsMatch?.OtRate ?? 0,
-                            DtRate = vmsMatch?.DtRate ?? 0
-                        });
-                    }
+                    usedInvoices.Add(bestMatch.Invoice.Trim());
                 }
-                else
+
+                // Always produce one output row per processed payment.
+                outputRows.Add(new MicrosoftOutputRow
                 {
-                    outputRows.Add(new MicrosoftOutputRow
-                    {
-                        WeekEndingDate = "",
-                        Name = name,
-                        Invoice = "",
-                        AmountDue = 0,
-                        InvoiceLineItemEndDate = formattedLineItemEndDate,
-                        AggregateInvoiceLineItemAmount = aggregateAmount,
-                        Tax = tax,
-                        Notes = "",
-                        GroupId = groupId,
-                        Concat = $"{name} {formattedLineItemEndDate}",
-                        MicrosoftInvoice = microsoftInvoice,
-                        VmsIdentifier = vmsIdentifier,
-                        AggregateInvoicedNet = vmsMatch?.AggregateInvoicedNet ?? 0,
-                        Hours = vmsMatch?.Hours ?? 0,
-                        RtRate = vmsMatch?.RtRate ?? 0,
-                        OtRate = vmsMatch?.OtRate ?? 0,
-                        DtRate = vmsMatch?.DtRate ?? 0
-                    });
-                }
+                    WeekEndingDate = bestMatch != null
+                        ? bestMatch.WeekEndingDate.ToString("MM/dd/yyyy")
+                        : "",
+
+                    Name = name,
+
+                    Invoice = bestMatch?.Invoice ?? "",
+
+                    AmountDue = bestMatch?.AmountDue ?? 0,
+
+                    InvoiceLineItemEndDate = formattedLineItemEndDate,
+
+                    AggregateInvoiceLineItemAmount = aggregateAmount,
+
+                    Tax = tax,
+
+                    Notes = matchedWithoutTax
+                        ? "Sales Tax was not included in Amount Due!"
+                        : "",
+
+                    Concat = $"{name} {formattedLineItemEndDate}",
+
+                    MicrosoftInvoice = microsoftInvoice,
+
+                    VmsIdentifier = vmsIdentifier,
+
+                    AggregateInvoicedNet = vmsMatch?.AggregateInvoicedNet ?? 0,
+
+                    Hours = vmsMatch?.Hours ?? 0,
+
+                    RtRate = vmsMatch?.RtRate ?? 0,
+
+                    OtRate = vmsMatch?.OtRate ?? 0,
+
+                    DtRate = vmsMatch?.DtRate ?? 0
+                });              
             }
 
             decimal total = 0;
@@ -246,28 +252,7 @@ namespace KellyCashApp.Processors.Allegis
                 worksheet.Row(row).AdjustToContents();
             }
 
-            foreach (var group in outputRows.GroupBy(x => x.GroupId))
-            {
-                int firstOutputRow = outputRows.IndexOf(group.First()) + 2;
-                int lastOutputRow = outputRows.IndexOf(group.Last()) + 2;
-
-                if (lastOutputRow > firstOutputRow)
-                {
-                    worksheet.Range(firstOutputRow, 1, lastOutputRow, 1).Merge();
-                    worksheet.Range(firstOutputRow, 6, lastOutputRow, 6).Merge();
-                    worksheet.Range(firstOutputRow, 7, lastOutputRow, 7).Merge();
-                    worksheet.Range(firstOutputRow, 10, lastOutputRow, 10).Merge();
-                    worksheet.Range(firstOutputRow, 11, lastOutputRow, 11).Merge();
-                    worksheet.Range(firstOutputRow, 12, lastOutputRow, 12).Merge();
-                    worksheet.Range(firstOutputRow, 13, lastOutputRow, 13).Merge();
-                    worksheet.Range(firstOutputRow, 14, lastOutputRow, 14).Merge();
-                    worksheet.Range(firstOutputRow, 15, lastOutputRow, 15).Merge();
-                    worksheet.Range(firstOutputRow, 16, lastOutputRow, 16).Merge();
-                }
-
-                worksheet.Range(firstOutputRow, 1, lastOutputRow, 16)
-                    .Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-            }
+            
 
             ApplyFormatting(worksheet, outputRows.Count + 1, headers.Length);
 
@@ -382,59 +367,41 @@ namespace KellyCashApp.Processors.Allegis
                 }
             }
 
-            int totalRow = lastRow + 1;
-
-            var totalCell = worksheet.Cell(totalRow, 6);
-
-            totalCell.FormulaA1 = $"=SUM(F2:F{lastRow})";
-            totalCell.Style.Font.FontName = "Aptos Narrow";
-            totalCell.Style.Font.FontSize = 9;
-            totalCell.Style.Font.Bold = true;
-            totalCell.Style.Fill.BackgroundColor = XLColor.Yellow;
-            totalCell.Style.NumberFormat.Format = "$#,##0.00;($#,##0.00)";
-            totalCell.Style.Border.OutsideBorder = XLBorderStyleValues.Thin;
-
             worksheet.Range(1, 1, lastRow, lastColumn).SetAutoFilter();
         }
 
-        private static List<OirLookupRow> FindBestInvoiceCombination(
-    List<OirLookupRow> possibleMatches,
-    decimal targetAmount)
+        private static OirLookupRow? FindBestInvoiceMatch(
+     List<OirLookupRow> possibleMatches,
+     decimal targetAmount)
         {
             const decimal vmsFeeTolerancePercent = 0.05m;
+            const decimal exactTolerance = 0.10m;
 
-            decimal exactTolerance = 0.10m;
-            decimal feeTolerance = Math.Abs(targetAmount * vmsFeeTolerancePercent);
+            decimal feeTolerance =
+                Math.Abs(targetAmount * vmsFeeTolerancePercent);
 
-            List<OirLookupRow> bestMatch = new();
-            decimal bestDifference = decimal.MaxValue;
+            var bestMatch = possibleMatches
+                .Where(x => !string.IsNullOrWhiteSpace(x.Invoice))
+                .OrderBy(x =>
+                    Math.Abs(x.AmountDue - targetAmount))
+                .FirstOrDefault();
 
-            int count = possibleMatches.Count;
+            if (bestMatch == null)
+                return null;
 
-            for (int mask = 1; mask < (1 << count); mask++)
-            {
-                var currentGroup = new List<OirLookupRow>();
+            decimal difference =
+                Math.Abs(bestMatch.AmountDue - targetAmount);
 
-                for (int i = 0; i < count; i++)
-                {
-                    if ((mask & (1 << i)) != 0)
-                        currentGroup.Add(possibleMatches[i]);
-                }
+            // Exact or near-exact match.
+            if (difference <= exactTolerance)
+                return bestMatch;
 
-                decimal groupTotal = currentGroup.Sum(x => x.AmountDue);
-                decimal difference = Math.Abs(groupTotal - targetAmount);
+            // Match within the 5% VMS fee tolerance.
+            if (difference <= feeTolerance)
+                return bestMatch;
 
-                if (difference <= exactTolerance)
-                    return currentGroup;
-
-                if (difference <= feeTolerance && difference < bestDifference)
-                {
-                    bestDifference = difference;
-                    bestMatch = currentGroup;
-                }
-            }
-
-            return bestMatch;
+            // No valid single-invoice match.
+            return null;
         }
 
         private static int FindColumn(IXLWorksheet worksheet, int headerRow, string headerName)
@@ -525,7 +492,6 @@ namespace KellyCashApp.Processors.Allegis
             public decimal Tax { get; set; }
             public string Notes { get; set; } = "";
             public string InvoiceLineItemEndDate { get; set; } = "";
-            public int GroupId { get; set; }
             public string Concat { get; set; } = "";
             public string MicrosoftInvoice { get; set; } = "";
             public string VmsIdentifier { get; set; } = "";

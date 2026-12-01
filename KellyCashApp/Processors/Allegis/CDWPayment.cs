@@ -53,11 +53,12 @@ namespace KellyCashApp.Processors.Allegis
 
             var oirRows = BuildOirRows(openInvoiceMatches);
 
+            var usedInvoices = new HashSet<string>(
+             StringComparer.OrdinalIgnoreCase);
+
             int lastRow = worksheet.LastRowUsed()?.RowNumber() ?? FirstDataRow;
 
             var outputRows = new List<CDWOutputRow>();
-
-            int groupId = 0;
 
             var nameChanges = Rename.LoadNameChanges();
 
@@ -75,7 +76,6 @@ namespace KellyCashApp.Processors.Allegis
                 if (lineItemEndDate == DateTime.MinValue)
                     continue;
 
-                groupId++;
                 string formattedLineItemEndDate = lineItemEndDate.ToString("MM/dd/yyyy");
 
 
@@ -93,7 +93,11 @@ namespace KellyCashApp.Processors.Allegis
 
                 var possibleMatches = oirRows
                     .Where(x =>
-                        x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                        !string.IsNullOrWhiteSpace(x.Invoice)
+                        && !usedInvoices.Contains(x.Invoice.Trim())
+                        && x.Name.Equals(
+                            name,
+                            StringComparison.OrdinalIgnoreCase)
                         && x.WeekEndingDate >= monthStart
                         && x.WeekEndingDate <= monthEnd)
                     .OrderBy(x => x.WeekEndingDate)
@@ -101,59 +105,58 @@ namespace KellyCashApp.Processors.Allegis
 
                 bool matchedWithoutTax = false;
 
-                var matches = FindBestInvoiceCombination(possibleMatches, aggregateAmount);
+                // PRIORITY 1:
+                // Attempt to match one invoice using the full payment amount.
+                OirLookupRow? bestMatch = FindBestInvoiceMatch(
+                    possibleMatches,
+                    aggregateAmount);
 
-                if (!matches.Any() && tax != 0)
+                // PRIORITY 2:
+                // If no match was found, try the amount excluding sales tax.
+                if (bestMatch == null && tax != 0)
                 {
-                    matches = FindBestInvoiceCombination(possibleMatches, preTaxAggregateAmount);
+                    bestMatch = FindBestInvoiceMatch(
+                        possibleMatches,
+                        preTaxAggregateAmount);
 
-                    if (matches.Any())
+                    if (bestMatch != null)
                         matchedWithoutTax = true;
                 }
 
-                if (matches.Any())
+                // Always produce exactly one output row per processed payment.
+                outputRows.Add(new CDWOutputRow
                 {
-                    foreach (var match in matches)
-                    {
-                        outputRows.Add(new CDWOutputRow
-                        {
-                            WeekEndingDate = match.WeekEndingDate.ToString("MM/dd/yyyy"),
-                            Name = name,
-                            Invoice = match.Invoice,
-                            AmountDue = match.AmountDue,
-                            InvoiceLineItemEndDate = formattedLineItemEndDate,
-                            AggregateInvoiceLineItemAmount = aggregateAmount,
-                            Tax = tax,
-                            Notes = matchedWithoutTax
-                                ? "Sales Tax was not included in Amount Due!"
-                                : "",
-                            GroupId = groupId,
-                            Concat = $"{name} {formattedLineItemEndDate}",
-                            CDWInvoice = microsoftInvoice
+                    WeekEndingDate = bestMatch != null
+                        ? bestMatch.WeekEndingDate.ToString("MM/dd/yyyy")
+                        : "",
 
-                        });
-                    }
-                }
-                else
+                    Name = name,
+
+                    Invoice = bestMatch?.Invoice ?? "",
+
+                    AmountDue = bestMatch?.AmountDue ?? 0,
+
+                    InvoiceLineItemEndDate = formattedLineItemEndDate,
+
+                    AggregateInvoiceLineItemAmount = aggregateAmount,
+
+                    Tax = tax,
+
+                    Notes = matchedWithoutTax
+                        ? "Sales Tax was not included in Amount Due!"
+                        : "",
+
+                    Concat = $"{name} {formattedLineItemEndDate}",
+
+                    CDWInvoice = microsoftInvoice
+                });
+                if (bestMatch != null)
                 {
-                    outputRows.Add(new CDWOutputRow
-                    {
-                        WeekEndingDate = "",
-                        Name = name,
-                        Invoice = "",
-                        AmountDue = 0,
-                        InvoiceLineItemEndDate = formattedLineItemEndDate,
-                        AggregateInvoiceLineItemAmount = aggregateAmount,
-                        Tax = tax,
-                        Notes = "",
-                        GroupId = groupId,
-                        Concat = $"{name} {formattedLineItemEndDate}",
-                        CDWInvoice = microsoftInvoice
-                    });
+                    usedInvoices.Add(bestMatch.Invoice.Trim());
                 }
             }
 
-            decimal total = 0;
+                decimal total = 0;
 
             for (int row = FirstDataRow; row <= lastRow; row++)
             {
@@ -202,30 +205,7 @@ namespace KellyCashApp.Processors.Allegis
                 worksheet.Cell(row, 10).Value = item.CDWInvoice;
 
                 worksheet.Row(row).AdjustToContents();
-            }
-
-            foreach (var group in outputRows.GroupBy(x => x.GroupId))
-            {
-                int firstOutputRow = outputRows.IndexOf(group.First()) + 2;
-                int lastOutputRow = outputRows.IndexOf(group.Last()) + 2;
-
-                if (lastOutputRow > firstOutputRow)
-                {
-                    worksheet.Range(firstOutputRow, 1, lastOutputRow, 1).Merge();
-                    worksheet.Range(firstOutputRow, 6, lastOutputRow, 6).Merge();
-                    worksheet.Range(firstOutputRow, 7, lastOutputRow, 7).Merge();
-                    worksheet.Range(firstOutputRow, 10, lastOutputRow, 10).Merge();
-                    worksheet.Range(firstOutputRow, 11, lastOutputRow, 11).Merge();
-                    worksheet.Range(firstOutputRow, 12, lastOutputRow, 12).Merge();
-                    worksheet.Range(firstOutputRow, 13, lastOutputRow, 13).Merge();
-                    worksheet.Range(firstOutputRow, 14, lastOutputRow, 14).Merge();
-                    worksheet.Range(firstOutputRow, 15, lastOutputRow, 15).Merge();
-                    worksheet.Range(firstOutputRow, 16, lastOutputRow, 16).Merge();
-                }
-
-                worksheet.Range(firstOutputRow, 1, lastOutputRow, 16)
-                    .Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-            }
+            }          
 
             ApplyFormatting(worksheet, outputRows.Count + 1, headers.Length);
 
@@ -340,135 +320,117 @@ namespace KellyCashApp.Processors.Allegis
                 }
             }
 
-            int totalRow = lastRow + 1;
-
-            var totalCell = worksheet.Cell(totalRow, 6);
-
-            totalCell.FormulaA1 = $"=SUM(F2:F{lastRow})";
-            totalCell.Style.Font.FontName = "Aptos Narrow";
-            totalCell.Style.Font.FontSize = 9;
-            totalCell.Style.Font.Bold = true;
-            totalCell.Style.Fill.BackgroundColor = XLColor.Yellow;
-            totalCell.Style.NumberFormat.Format = "$#,##0.00;($#,##0.00)";
-            totalCell.Style.Border.OutsideBorder = XLBorderStyleValues.Thin;
-
             worksheet.Range(1, 1, lastRow, lastColumn).SetAutoFilter();
         }
 
-        private static List<OirLookupRow> FindBestInvoiceCombination(
-    List<OirLookupRow> possibleMatches,
-    decimal targetAmount)
-        {
-            const decimal vmsFeeTolerancePercent = 0.05m;
-
-            decimal exactTolerance = 0.10m;
-            decimal feeTolerance = Math.Abs(targetAmount * vmsFeeTolerancePercent);
-
-            List<OirLookupRow> bestMatch = new();
-            decimal bestDifference = decimal.MaxValue;
-
-            int count = possibleMatches.Count;
-
-            for (int mask = 1; mask < (1 << count); mask++)
+        private static OirLookupRow? FindBestInvoiceMatch(
+                List<OirLookupRow> possibleMatches,
+        decimal targetAmount)
             {
-                var currentGroup = new List<OirLookupRow>();
+                const decimal vmsFeeTolerancePercent = 0.05m;
+                const decimal exactTolerance = 0.10m;
 
-                for (int i = 0; i < count; i++)
-                {
-                    if ((mask & (1 << i)) != 0)
-                        currentGroup.Add(possibleMatches[i]);
-                }
+                decimal feeTolerance =
+                    Math.Abs(targetAmount * vmsFeeTolerancePercent);
 
-                decimal groupTotal = currentGroup.Sum(x => x.AmountDue);
-                decimal difference = Math.Abs(groupTotal - targetAmount);
+                var bestMatch = possibleMatches
+                    .Where(x => !string.IsNullOrWhiteSpace(x.Invoice))
+                    .OrderBy(x =>
+                        Math.Abs(x.AmountDue - targetAmount))
+                    .FirstOrDefault();
 
+                if (bestMatch == null)
+                    return null;
+
+                decimal difference =
+                    Math.Abs(bestMatch.AmountDue - targetAmount);
+
+                // Accept an exact or near-exact match.
                 if (difference <= exactTolerance)
-                    return currentGroup;
+                    return bestMatch;
 
-                if (difference <= feeTolerance && difference < bestDifference)
+                // Accept a match within the 5% VMS fee tolerance.
+                if (difference <= feeTolerance)
+                    return bestMatch;
+
+                // No valid single-invoice match.
+                return null;
+            }
+
+            private static int FindColumn(IXLWorksheet worksheet, int headerRow, string headerName)
+            {
+                int lastColumn = worksheet.LastColumnUsed()?.ColumnNumber() ?? 50;
+
+                for (int col = 1; col <= lastColumn; col++)
                 {
-                    bestDifference = difference;
-                    bestMatch = currentGroup;
+                    string headerText = worksheet.Cell(headerRow, col).GetString().Trim();
+
+                    if (headerText.Equals(headerName, StringComparison.OrdinalIgnoreCase))
+                        return col;
                 }
+
+                return -1;
             }
 
-            return bestMatch;
-        }
-
-        private static int FindColumn(IXLWorksheet worksheet, int headerRow, string headerName)
-        {
-            int lastColumn = worksheet.LastColumnUsed()?.ColumnNumber() ?? 50;
-
-            for (int col = 1; col <= lastColumn; col++)
+            private static string FormatName(string input)
             {
-                string headerText = worksheet.Cell(headerRow, col).GetString().Trim();
+                input = input.Trim();
 
-                if (headerText.Equals(headerName, StringComparison.OrdinalIgnoreCase))
-                    return col;
+                if (!input.Contains(","))
+                    return input;
+
+                string[] parts = input.Split(',', 2);
+
+                string last = ToTitle(parts[0].Trim());
+                string first = ToTitle(parts[1].Trim());
+
+                return $"{first} {last}".Trim();
             }
 
-            return -1;
-        }
-
-        private static string FormatName(string input)
-        {
-            input = input.Trim();
-
-            if (!input.Contains(","))
-                return input;
-
-            string[] parts = input.Split(',', 2);
-
-            string last = ToTitle(parts[0].Trim());
-            string first = ToTitle(parts[1].Trim());
-
-            return $"{first} {last}".Trim();
-        }
-
-        private static string ToTitle(string value)
-        {
-            return CultureInfo.CurrentCulture.TextInfo.ToTitleCase(value.ToLower());
-        }
-
-        private static DateTime GetDateValue(IXLCell cell)
-        {
-            if (cell.Value.IsDateTime)
-                return cell.GetDateTime();
-
-            if (DateTime.TryParse(cell.GetString().Trim(), out DateTime parsed))
-                return parsed;
-
-            return DateTime.MinValue;
-        }
-
-        private static decimal GetDecimalValue(IXLCell cell)
-        {
-            string raw = cell.Value.ToString()
-                .Replace("$", "")
-                .Replace(",", "")
-                .Replace("(", "-")
-                .Replace(")", "")
-                .Trim();
-
-            if (decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out decimal result))
-                return result;
-
-            return 0;
-        }
-
-        private static string GetUniqueOutputPath(string folderPath, string fileName)
-        {
-            string name = Path.GetFileNameWithoutExtension(fileName);
-            string ext = Path.GetExtension(fileName);
-
-            string path = Path.Combine(folderPath, fileName);
-            int counter = 1;
-
-            while (File.Exists(path))
+            private static string ToTitle(string value)
             {
-                path = Path.Combine(folderPath, $"{name} ({counter}){ext}");
-                counter++;
+                return CultureInfo.CurrentCulture.TextInfo.ToTitleCase(value.ToLower());
             }
+
+            private static DateTime GetDateValue(IXLCell cell)
+            {
+                if (cell.Value.IsDateTime)
+                    return cell.GetDateTime();
+
+                if (DateTime.TryParse(cell.GetString().Trim(), out DateTime parsed))
+                    return parsed;
+
+                return DateTime.MinValue;
+            }
+
+            private static decimal GetDecimalValue(IXLCell cell)
+            {
+                string raw = cell.Value.ToString()
+                    .Replace("$", "")
+                    .Replace(",", "")
+                    .Replace("(", "-")
+                    .Replace(")", "")
+                    .Trim();
+
+                if (decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out decimal result))
+                    return result;
+
+                return 0;
+            }
+
+            private static string GetUniqueOutputPath(string folderPath, string fileName)
+            {
+                string name = Path.GetFileNameWithoutExtension(fileName);
+                string ext = Path.GetExtension(fileName);
+
+                string path = Path.Combine(folderPath, fileName);
+                int counter = 1;
+
+                while (File.Exists(path))
+                {
+                    path = Path.Combine(folderPath, $"{name} ({counter}){ext}");
+                    counter++;
+                }
 
             return path;
         }
@@ -483,7 +445,6 @@ namespace KellyCashApp.Processors.Allegis
             public decimal Tax { get; set; }
             public string Notes { get; set; } = "";
             public string InvoiceLineItemEndDate { get; set; } = "";
-            public int GroupId { get; set; }
             public string Concat { get; set; } = "";
             public string CDWInvoice { get; set; } = "";
 

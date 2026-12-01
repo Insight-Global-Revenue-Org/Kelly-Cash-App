@@ -98,6 +98,10 @@ namespace KellyCashApp.Processors.Kelly_Services
             // so we can search by name/date/amount.
             var oirRows = BuildOirRows(openInvoiceMatches);
 
+            // Track OIR invoices that have already been matched.
+            var usedInvoices = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+
             var outputRows = new List<JohnsonJohnsonOutputRow>();
 
             int lastRow =
@@ -238,6 +242,9 @@ namespace KellyCashApp.Processors.Kelly_Services
 
                     var fixedFeeMatches = oirRows
                         .Where(x =>
+                            !string.IsNullOrWhiteSpace(x.Invoice) &&
+                            !usedInvoices.Contains(x.Invoice.Trim()))
+                        .Where(x =>
                         {
                             if (!TryParseFixedFeeMilestone(
                                 x.Name,
@@ -267,6 +274,8 @@ namespace KellyCashApp.Processors.Kelly_Services
                     {
                         var possibleMatches = oirRows
                             .Where(x =>
+                                !string.IsNullOrWhiteSpace(x.Invoice) &&
+                                !usedInvoices.Contains(x.Invoice.Trim()) &&
                                 x.Name.Equals(
                                     name,
                                     StringComparison.OrdinalIgnoreCase))
@@ -310,10 +319,13 @@ namespace KellyCashApp.Processors.Kelly_Services
 
                 if (bestMatch != null)
                 {
+                    // Prevent this invoice from being matched again.
+                    usedInvoices.Add(bestMatch.Invoice.Trim());
+
                     outputRows.Add(
                         new JohnsonJohnsonOutputRow
-                        {
-                            WeekEndingDate =
+                
+                                            WeekEndingDate =
                                 formattedWeekEndingDate,
 
                             Name =

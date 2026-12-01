@@ -77,6 +77,10 @@ namespace KellyCashApp.Processors.Kelly_Services
             // so we can search by name/date/amount.
             var oirRows = BuildOirRows(openInvoiceMatches);
 
+            // Track OIR invoices that have already been matched.
+            var usedInvoices = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+
             var outputRows = new List<KenvueOutputRow>();
 
             int lastRow =
@@ -178,77 +182,122 @@ namespace KellyCashApp.Processors.Kelly_Services
                 // invoice belonging to that contractor.
                 // -----------------------------------------------------
 
-                var possibleMatches =
-                    string.IsNullOrWhiteSpace(name)
-                        ? new List<OirLookupRow>()
-                        : oirRows
-                            .Where(x =>
-                                x.Name.Equals(
-                                    name,
-                                    StringComparison.OrdinalIgnoreCase))
-                            .ToList();
-
                 // -----------------------------------------------------
-                // If the VMS Fee Description gave us a month/year,
-                // only consider OIR invoices from that same month/year.
+                // KENVUE INVOICE MATCHING HIERARCHY
                 //
-                // If no month/year was parsed, leave possibleMatches
-                // unchanged so the old amount-only behavior is used.
-                // -----------------------------------------------------
-
-                // -----------------------------------------------------
-                // KENVUE MONTH MATCHING LOGIC
-                //
-                // Priority 1: Exact month and year.
-                // Priority 2: First 7 days of the following month.
-                // Never consider invoices from the previous month.
+                // Priority 1: Fixed Fee Milestone name + embedded month.
+                // Priority 2: Exact OIR Week Ending month.
+                // Priority 3: First 7 days of the following month.
                 // -----------------------------------------------------
 
                 OirLookupRow? bestMatch = null;
 
-                if (feeMonth.HasValue)
+                if (!string.IsNullOrWhiteSpace(name) &&
+                    feeMonth.HasValue)
                 {
                     DateTime targetMonth = new DateTime(
                         feeMonth.Value.Year,
                         feeMonth.Value.Month,
                         1);
 
-                    DateTime nextMonth = targetMonth.AddMonths(1);
+                    DateTime nextMonth =
+                        targetMonth.AddMonths(1);
 
-                    // Exclusive cutoff: the 8th day of the next month.
-                    DateTime nextMonthCutoff = nextMonth.AddDays(7);
+                    DateTime nextMonthCutoff =
+                        nextMonth.AddDays(7);
 
+                    string normalizedName = Regex.Replace(
+                        name.Trim(),
+                        @"\s+",
+                        " ");
+
+                    // -------------------------------------------------
                     // PRIORITY 1:
-                    // Search invoices within the exact fee month.
-                    var exactMonthMatches = possibleMatches
+                    // Fixed Fee Milestone matching.
+                    //
+                    // Search all OIR rows using the embedded contractor
+                    // name and billing month instead of Week Ending Date.
+                    // -------------------------------------------------
+
+                    var fixedFeeMatches = oirRows
                         .Where(x =>
-                            x.WeekEndingDate >= targetMonth &&
-                            x.WeekEndingDate < nextMonth)
+                            !string.IsNullOrWhiteSpace(x.Invoice) &&
+                            !usedInvoices.Contains(x.Invoice.Trim()))
+                        .Where(x =>
+                        {
+                            if (!TryParseFixedFeeMilestone(
+                                x.Name,
+                                out string milestoneName,
+                                out DateTime milestoneMonth))
+                            {
+                                return false;
+                            }
+
+                            return milestoneName.Equals(
+                                       normalizedName,
+                                       StringComparison.OrdinalIgnoreCase)
+                                   && milestoneMonth == targetMonth;
+                        })
                         .ToList();
 
                     bestMatch = FindClosestInvoiceMatch(
-                        exactMonthMatches,
+                        fixedFeeMatches,
                         aggregateAmountPaid);
 
-                    // PRIORITY 2:
-                    // If no valid exact-month match was found,
-                    // search the first 7 days of the following month.
+                    // -------------------------------------------------
+                    // If no valid Fixed Fee Milestone match was found,
+                    // fall back to standard contractor matching.
+                    // -------------------------------------------------
+
                     if (bestMatch == null)
                     {
-                        var nextMonthMatches = possibleMatches
+                        var possibleMatches = oirRows
                             .Where(x =>
-                                x.WeekEndingDate >= nextMonth &&
-                                x.WeekEndingDate < nextMonthCutoff)
+                                x.Name.Equals(
+                                    name,
+                                    StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+
+                        // ---------------------------------------------
+                        // PRIORITY 2:
+                        // Exact OIR Week Ending month and year.
+                        // ---------------------------------------------
+
+                        var exactMonthMatches = possibleMatches
+                            .Where(x =>
+                                x.WeekEndingDate >= targetMonth &&
+                                x.WeekEndingDate < nextMonth)
                             .ToList();
 
                         bestMatch = FindClosestInvoiceMatch(
-                            nextMonthMatches,
+                            exactMonthMatches,
                             aggregateAmountPaid);
+
+                        // ---------------------------------------------
+                        // PRIORITY 3:
+                        // First 7 days of the following month.
+                        // ---------------------------------------------
+
+                        if (bestMatch == null)
+                        {
+                            var nextMonthMatches = possibleMatches
+                                .Where(x =>
+                                    x.WeekEndingDate >= nextMonth &&
+                                    x.WeekEndingDate < nextMonthCutoff)
+                                .ToList();
+
+                            bestMatch = FindClosestInvoiceMatch(
+                                nextMonthMatches,
+                                aggregateAmountPaid);
+                        }
                     }
                 }
 
                 if (bestMatch != null)
                 {
+                    // Prevent this invoice from being matched again.
+                    usedInvoices.Add(bestMatch.Invoice.Trim());
+
                     outputRows.Add(
                         new KenvueOutputRow
                         {
@@ -447,6 +496,101 @@ namespace KellyCashApp.Processors.Kelly_Services
                 $"Kenvue - {formattedTotal}");
 
             return outputPath;
+        }
+
+        private static bool TryParseFixedFeeMilestone(
+    string consultant,
+    out string workerName,
+    out DateTime feeMonth)
+        {
+            workerName = "";
+            feeMonth = DateTime.MinValue;
+
+            if (string.IsNullOrWhiteSpace(consultant))
+                return false;
+
+            Match milestoneMatch = Regex.Match(
+                consultant,
+                @"^\s*Fixed\s+Fee\s+Milestone\s*\((?<content>.+)\)\s*$",
+                RegexOptions.IgnoreCase);
+
+            if (!milestoneMatch.Success)
+                return false;
+
+            string content = milestoneMatch
+                .Groups["content"]
+                .Value
+                .Trim();
+
+            string months =
+                @"January|February|March|April|May|June|" +
+                @"July|August|September|October|November|December|" +
+                @"Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec";
+
+            string datePattern =
+                $@"\b(?<month>{months})\.?\s+['‘’]?\s*" +
+                @"(?<year>\d{4}|\d{2})(?!\w)\s*['‘’]?";
+
+            MatchCollection dateMatches = Regex.Matches(
+                content,
+                datePattern,
+                RegexOptions.IgnoreCase);
+
+            if (dateMatches.Count != 1)
+                return false;
+
+            Match dateMatch = dateMatches[0];
+
+            string monthText =
+                dateMatch.Groups["month"].Value;
+
+            string yearText =
+                dateMatch.Groups["year"].Value;
+
+            if (!int.TryParse(yearText, out int year))
+                return false;
+
+            // Convert two-digit years into four-digit years.
+            if (yearText.Length == 2)
+                year += 2000;
+
+            string monthAbbreviation =
+                monthText.Substring(0, 3);
+
+            if (!DateTime.TryParseExact(
+                monthAbbreviation,
+                "MMM",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out DateTime parsedMonth))
+            {
+                return false;
+            }
+
+            if (year < 1 || year > 9999)
+                return false;
+
+            feeMonth = new DateTime(
+                year,
+                parsedMonth.Month,
+                1);
+
+            // Remove the embedded month and year.
+            workerName = content.Remove(
+                dateMatch.Index,
+                dateMatch.Length);
+
+            // Remove surrounding separators.
+            workerName = workerName.Trim(
+                ' ', '-', '–', '—', ',', ':', ';');
+
+            // Normalize whitespace.
+            workerName = Regex.Replace(
+                workerName,
+                @"\s+",
+                " ").Trim();
+
+            return !string.IsNullOrWhiteSpace(workerName);
         }
 
         // =============================================================
